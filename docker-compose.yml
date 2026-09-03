@@ -1,50 +1,138 @@
 version: '3.8'
 
 services:
+  # ──────────────────────────────────────────────────────────────
+  # 1. PostgreSQL — primary transactional store (Identity, Catalog, Order, Payment, Inventory)
+  # ──────────────────────────────────────────────────────────────
   postgres:
     image: postgres:15-alpine
     container_name: nilecaer-postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: nilecaer
       POSTGRES_PASSWORD: password123
       POSTGRES_DB: nilecaer_db
     ports:
-      - "5432:5432"
+      - "5440:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nilecaer -d nilecaer_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
+  # ──────────────────────────────────────────────────────────────
+  # 2. Redis — sessions, cart, hot-SKU gate, rate-limit, saga locks
+  # ──────────────────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
     container_name: nilecaer-redis
+    restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "6380:6379"
     volumes:
       - redis_data:/data
+    command: redis-server --appendonly yes --save 60 1
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
-  cassandra:
-    image: cassandra:4.1
-    container_name: nilecaer-cassandra
+  # ──────────────────────────────────────────────────────────────
+  # 3. MongoDB — Notification service append-only history (replaces Cassandra)
+  # ──────────────────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7
+    container_name: nilecaer-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: nilecaer
+      MONGO_INITDB_ROOT_PASSWORD: password123
+      MONGO_INITDB_DATABASE: nilecaer_db
     ports:
-      - "9042:9042"
+      - "27018:27017"
     volumes:
-      - cassandra_data:/var/lib/cassandra
+      - mongodb_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.1
-    container_name: nilecaer-elasticsearch
+  # ──────────────────────────────────────────────────────────────
+  # 4. OpenSearch — Catalog search / faceted search (replaces Elasticsearch)
+  # ──────────────────────────────────────────────────────────────
+  opensearch:
+    image: opensearchproject/opensearch:2.12.0
+    container_name: nilecaer-opensearch
+    restart: unless-stopped
     environment:
       - discovery.type=single-node
-      - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - plugins.security.disabled=true
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=NileCaer#2024
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+      - bootstrap.memory_lock=false
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
     ports:
-      - "9200:9200"
+      - "9200:9200"   # REST API (same as ES)
+      - "9600:9600"   # Performance Analyzer
     volumes:
-      - elasticsearch_data:/usr/share/elasticsearch/data
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
-  # Single broker Kafka KRaft (no ZooKeeper needed)
+  # Optional: OpenSearch Dashboards (comment out if not needed)
+  # opensearch-dashboards:
+  #   image: opensearchproject/opensearch-dashboards:2.15.0
+  #   container_name: nilecaer-opensearch-dashboards
+  #   ports:
+  #     - "5601:5601"
+  #   environment:
+  #     OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+  #   depends_on:
+  #     opensearch:
+  #       condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────
+  # 5. MinIO — S3-compatible object storage (product images, exports, backups)
+  # ──────────────────────────────────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: nilecaer-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: nilecaer
+      MINIO_ROOT_PASSWORD: password123
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Console
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────────────────────
+  # 6. Kafka (KRaft, no ZooKeeper) — event backbone + transactional outbox
+  # ──────────────────────────────────────────────────────────────
   kafka:
     image: confluentinc/cp-kafka:7.4.0
     container_name: nilecaer-kafka
+    restart: unless-stopped
     ports:
       - "9092:9092"
     environment:
@@ -63,9 +151,257 @@ services:
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
       KAFKA_LOG_DIRS: '/tmp/kraft-combined-logs'
       CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+    healthcheck:
+      test: ["CMD-SHELL", "cub kafka-ready -b localhost:9092 1 20 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────────────────────
+  # Catalog Service — CQRS (PostgreSQL write + OpenSearch read)
+  # ──────────────────────────────────────────────────────────────
+  catalog:
+    build:
+      context: ./apps/catalog
+      dockerfile: Dockerfile
+    container_name: nilecaer-catalog
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      PORT: 3002
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_INDEX: products
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: catalog.events
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3002/api/v1/catalog/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # CQRS read-side: consumes catalog.events and maintains the OpenSearch read model.
+  catalog-worker:
+    build:
+      context: ./apps/catalog
+      dockerfile: Dockerfile
+    container_name: nilecaer-catalog-worker
+    restart: unless-stopped
+    command: ["npm", "run", "consumer"]
+    environment:
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_INDEX: products
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: catalog.events
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Cart Service — Redis-backed ephemeral cart (TTL), guest→user merge, price sync.
+  cart:
+    build:
+      context: ./apps/cart
+      dockerfile: Dockerfile
+    container_name: nilecaer-cart
+    restart: unless-stopped
+    ports:
+      - "3003:3003"
+    environment:
+      PORT: 3003
+      REDIS_URL: redis://redis:6379
+      CART_TTL_SECONDS: 2592000
+      CATALOG_URL: http://catalog:3002
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: cart.events
+      NODE_ENV: production
+    depends_on:
+      redis:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3003/api/v1/cart/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Consumes catalog.events to refresh cart item price/name snapshots.
+  cart-worker:
+    build:
+      context: ./apps/cart
+      dockerfile: Dockerfile
+    container_name: nilecaer-cart-worker
+    restart: unless-stopped
+    command: ["npm", "run", "consumer"]
+    environment:
+      REDIS_URL: redis://redis:6379
+      CATALOG_URL: http://catalog:3002
+      KAFKA_BROKERS: kafka:9092
+      NODE_ENV: production
+    depends_on:
+      redis:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────
+  # Inventory Service — PostgreSQL + Redis hot-SKU gate, 2-phase reservations
+  # ──────────────────────────────────────────────────────────────
+  inventory:
+    build:
+      context: ./apps/inventory
+      dockerfile: Dockerfile
+    container_name: nilecaer-inventory
+    restart: unless-stopped
+    ports:
+      - "3004:3004"
+    environment:
+      PORT: 3004
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: inventory.events
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3004/api/v1/inventory/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Sweeper: releases expired reservations (15-min TTL) + reconciles Redis cache.
+  inventory-worker:
+    build:
+      context: ./apps/inventory
+      dockerfile: Dockerfile
+    container_name: nilecaer-inventory-worker
+    restart: unless-stopped
+    command: ["npm", "run", "worker:prod"]
+    environment:
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: inventory.events
+      SWEEP_INTERVAL_MS: 30000
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────
+  # Order Service — PostgreSQL + outbox, saga orchestration
+  #   (reserve inventory -> charge payment -> confirm; compensating on failure)
+  # ──────────────────────────────────────────────────────────────
+  order:
+    build:
+      context: ./apps/order
+      dockerfile: Dockerfile
+    container_name: nilecaer-order
+    restart: unless-stopped
+    ports:
+      - "3005:3005"
+    environment:
+      PORT: 3005
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: order.events
+      INVENTORY_URL: http://inventory:3004
+      # Payment service (SRS, not yet built): empty => deterministic mock success.
+      PAYMENT_URL: ""
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      inventory:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3005/api/v1/orders/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Outbox relay (orders.outbox -> Kafka) + recovery of stuck sagas.
+  order-worker:
+    build:
+      context: ./apps/order
+      dockerfile: Dockerfile
+    container_name: nilecaer-order-worker
+    restart: unless-stopped
+    command: ["npm", "run", "worker:prod"]
+    environment:
+      DATABASE_URL: postgres://nilecaer:password123@postgres:5432/nilecaer_db
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: order.events
+      INVENTORY_URL: http://inventory:3004
+      PAYMENT_URL: ""
+      NODE_ENV: production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      inventory:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  # ──────────────────────────────────────────────────────────────
+  # MinIO bootstrap — auto-create buckets on first start
+  # ──────────────────────────────────────────────────────────────
+  minio-setup:
+    image: minio/mc:latest
+    container_name: nilecaer-minio-setup
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set nilecaer http://minio:9000 nilecaer password123;
+      /usr/bin/mc mb nilecaer/nilecaer-catalog --ignore-existing;
+      /usr/bin/mc mb nilecaer/nilecaer-backups --ignore-existing;
+      /usr/bin/mc anonymous set download nilecaer/nilecaer-catalog;
+      echo 'MinIO buckets ready';
+      exit 0;
+      "
+    restart: "no"
 
 volumes:
   postgres_data:
   redis_data:
-  cassandra_data:
-  elasticsearch_data:
+  mongodb_data:
+  opensearch_data:
+  minio_data:
